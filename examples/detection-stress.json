@@ -1,0 +1,9 @@
+{
+  "image": "coins.png",
+  "true_positives": 18,
+  "false_positives": 1,
+  "missed_coins": 6,
+  "precision": 0.9473684210526315,
+  "recall": 0.75,
+  "centre_and_radius_tolerance": 0.25
+}
