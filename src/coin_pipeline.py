@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from pathlib import Path
 
@@ -167,41 +168,87 @@ def load_classification_folder(folder: Path) -> tuple[np.ndarray, np.ndarray]:
     return np.vstack(features), np.asarray(labels)
 
 
-def classify(train_dir: Path, test_dir: Path) -> None:
+def train_classifier(features: np.ndarray, labels: np.ndarray) -> SVC:
+    if len(np.unique(labels)) < 2:
+        raise ValueError("The training directory must contain at least two classes")
+    return SVC(kernel="linear", class_weight="balanced").fit(features, labels)
+
+
+def write_report(path: Path, report: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+
+
+def classify(train_dir: Path, test_dir: Path, report_path: Path | None = None) -> None:
     if train_dir.resolve() == test_dir.resolve():
         raise ValueError("Provide separate training and test directories")
     x_train, y_train = load_classification_folder(train_dir)
     x_test, y_test = load_classification_folder(test_dir)
-    train_labels = set(y_train.tolist())
-    if len(train_labels) < 2:
-        raise ValueError("The training directory must contain at least two classes")
-    unseen = set(y_test.tolist()) - train_labels
+    clf = train_classifier(x_train, y_train)
+    unseen = set(y_test.tolist()) - set(clf.classes_.tolist())
     if unseen:
         names = ", ".join(ID_TO_LABEL[i] for i in sorted(unseen))
         raise ValueError(f"Test classes missing from the training directory: {names}")
-    clf = SVC(kernel="linear", class_weight="balanced")
-    clf.fit(x_train, y_train)
     predictions = clf.predict(x_test)
     present_labels = sorted(set(y_test.tolist()) | set(predictions.tolist()))
     names = [ID_TO_LABEL[i] for i in present_labels]
     print(f"Training images: {len(y_train)} | test images: {len(y_test)}")
     print(classification_report(y_test, predictions, labels=present_labels, target_names=names, zero_division=0))
+    if report_path is not None:
+        write_report(report_path, {
+            "training_images": len(y_train),
+            "test_images": len(y_test),
+            "metrics": classification_report(
+                y_test, predictions, labels=present_labels, target_names=names, output_dict=True, zero_division=0,
+            ),
+        })
 
 
-def make_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Coin detection and recognition")
-    sub = parser.add_subparsers(dest="command", required=True)
-    detect = sub.add_parser("detect")
+def crop_circle(image: np.ndarray, x: int, y: int, radius: int) -> np.ndarray:
+    height, width = image.shape[:2]
+    left, top = max(0, x - radius), max(0, y - radius)
+    right, bottom = min(width, x + radius + 1), min(height, y + radius + 1)
+    crop = image[top:bottom, left:right]
+    return cv2.copyMakeBorder(
+        crop, top - (y - radius), y + radius + 1 - bottom,
+        left - (x - radius), x + radius + 1 - right, cv2.BORDER_CONSTANT,
+    )
+
+
+def recognize(image: np.ndarray, circles, train_dir: Path) -> list[dict]:
+    features, labels = load_classification_folder(train_dir)
+    classifier = train_classifier(features, labels)
+    if not circles:
+        return []
+    crops = [hog_descriptor(crop_circle(image, x, y, radius)) for x, y, radius, _ in circles]
+    return [
+        {"x": x, "y": y, "radius": radius, "votes": votes, "class": ID_TO_LABEL[int(label)]}
+        for (x, y, radius, votes), label in zip(circles, classifier.predict(np.stack(crops)), strict=True)
+    ]
+
+
+def add_detection_arguments(detect: argparse.ArgumentParser, default_output: str) -> None:
     detect.add_argument("--image", type=Path, required=True)
-    detect.add_argument("--output", type=Path, default=Path("outputs/detected.jpg"))
+    detect.add_argument("--output", type=Path, default=Path(default_output))
     detect.add_argument("--min-radius", type=int, required=True)
     detect.add_argument("--max-radius", type=int, required=True)
     detect.add_argument("--radius-step", type=int, default=3, help="Radius sampling interval in pixels")
     detect.add_argument("--threshold", type=int, default=20, help="Minimum votes for a circle center")
     detect.add_argument("--sigma", type=float, default=2.3)
+    detect.add_argument("--report", type=Path, help="Write detections to a JSON file")
+
+
+def make_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Coin detection and recognition")
+    sub = parser.add_subparsers(dest="command", required=True)
+    add_detection_arguments(sub.add_parser("detect"), "outputs/detected.jpg")
+    recognition = sub.add_parser("recognize", help="Detect and classify coins in the same image")
+    add_detection_arguments(recognition, "outputs/recognized.jpg")
+    recognition.add_argument("--train", type=Path, required=True, help="Labeled cropped coin images")
     classify_parser = sub.add_parser("classify")
     classify_parser.add_argument("--train", type=Path, required=True)
     classify_parser.add_argument("--test", type=Path, required=True)
+    classify_parser.add_argument("--report", type=Path, help="Write classification metrics to a JSON file")
     return parser
 
 
@@ -210,20 +257,34 @@ def main() -> None:
     args = parser.parse_args()
     try:
         if args.command == "classify":
-            classify(args.train, args.test)
+            classify(args.train, args.test, args.report)
             return
         if args.image.resolve() == args.output.resolve():
             raise ValueError("Choose an output path different from the input image")
+        if args.report is not None and args.report.resolve() in {args.image.resolve(), args.output.resolve()}:
+            raise ValueError("Choose a JSON report path different from the input and output images")
         image = cv2.imread(str(args.image), cv2.IMREAD_COLOR)
         if image is None:
             raise OSError(f"Could not read {args.image}")
         circles = detect_circles(
             image, args.min_radius, args.max_radius, args.threshold, args.sigma, radius_step=args.radius_step,
         )
-        rendered = draw_circles(image, circles)
+        if args.command == "recognize":
+            detections = recognize(image, circles, args.train)
+            rendered = image.copy()
+            for coin in detections:
+                x, y, radius = coin["x"], coin["y"], coin["radius"]
+                cv2.circle(rendered, (x, y), radius, (0, 255, 0), 2)
+                cv2.putText(rendered, coin["class"], (max(0, x - radius), max(12, y - radius)),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 255, 0), 1, cv2.LINE_AA)
+        else:
+            detections = [{"x": x, "y": y, "radius": radius, "votes": votes} for x, y, radius, votes in circles]
+            rendered = draw_circles(image, circles)
         args.output.parent.mkdir(parents=True, exist_ok=True)
         if not cv2.imwrite(str(args.output), rendered):
             raise OSError(f"Could not write {args.output}")
+        if args.report is not None:
+            write_report(args.report, {"image": args.image.name, "detections": detections})
     except (OSError, ValueError, cv2.error) as exc:
         parser.error(str(exc))
     print(f"Detected {len(circles)} circles; saved {args.output}")
